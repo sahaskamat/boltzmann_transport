@@ -5,13 +5,13 @@ import time
 
 start = time.perf_counter()
 
-dispersionInstance = create_dispersion(T=190e-3,T1multvalue=-0.132,T11multvalue=0.066,Tzmultvalue=0.0376,mumultvalue=0.81 )
+dispersionInstance = create_dispersion(T=190e-3,T1multvalue=-0.132,T11multvalue=0.066,Tzmultvalue=0.0376,mumultvalue=0.87 )
 FSinstance = create_FS(dispersionInstance,res_z=20,res_xy=100)
 FSinstance.calculateDoping()
 
 scattering_params_list = [
-    ["pipidelta_exp",True,{"strength":4,"spread_xy":0.13,"n":4}],
-    ["crepe",True,{"strength":0,"spread_xy":0.136}]
+    ["pipidelta_exp",True,{"strength":-1000,"spread_xy":0.13,"n":4}],
+    ["crepe",False,{"strength":10,"spread_xy":0.8}]
 ]
 SMinstance = create_SM(dispersionInstance,FSinstance,invtau_iso=9,scattering_params_list=scattering_params_list)
 
