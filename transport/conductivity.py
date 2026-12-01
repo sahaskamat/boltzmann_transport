@@ -6,39 +6,39 @@ def kronecker_delta(x,y,atol=1e-5):
     return np.isclose(x,y,atol=atol).astype(int)
 
 class Conductivity:
-    """
-    Inputs:
-    dispersionInstance (object of type dispersion)
-    orbitsInstance (object of type orbits)
-    initialPointsInstance (object of type initialpoints)
-
-    Contains methods to calculate the Amatrix, alpha, and sigma
-    """
+    """Solve for the response and integrate the conductivity tensor."""
     def __init__(self,scatteringMatrixInstance):
         self.SMInstance = scatteringMatrixInstance
+        grad = scatteringMatrixInstance.dedk_list
+        area = scatteringMatrixInstance.patcharealist
+        self.current = (3.699 / (4 * np.pi**3)) * grad.T * (area / np.linalg.norm(grad, axis=1))
+
+    def _solve(self, matrix, invtau_iso=0):
+        if invtau_iso:
+            matrix = matrix.copy()
+            if sp.sparse.issparse(matrix):
+                matrix.setdiag(matrix.diagonal() + invtau_iso)
+            else:
+                matrix.flat[::matrix.shape[0] + 1] += invtau_iso
+        if sp.sparse.issparse(matrix):
+            return sp.sparse.linalg.splu(matrix.tocsc()).solve(self.SMInstance.dedk_list)
+        return sp.linalg.solve(matrix, self.SMInstance.dedk_list)
 
     def createAlpha(self):
-        """Calculate"""
-        A = self.SMInstance.A_Bdependent + self.SMInstance.A_Bindependent
-        self.alpha = sp.linalg.solve(A,self.SMInstance.dedk_list)
+        sm = self.SMInstance
+        self.alpha = self._solve(sm.A_Bdependent + sm.A_Bindependent)
 
     def createSigma(self):
-        #creates an array of unit vectors of the velocity at each point on the discretized fermi surface
-        dedk_list = self.SMInstance.dedk_list
-        moddedk_list = dedk_list/np.linalg.norm(dedk_list,axis=1)[:,None]
-
-        #this creates the matrix sigma_mu_nu
-        #mu and nu range from 0 to 2, with 0 being x, 1 being y and 2 being z
-        self.sigma = np.zeros([3,3])
-        # IMPORTANT:Sigma is in units of Giga S/m (i.e. 1/Sigma is in units nOhm-m)
-
-        for mu in range(3):
-            for nu in range(3):
-                #this keeps track of the total area over which we integrate
-                self.areasum = 0
-                self.sigma[mu,nu] = (3.699/(4*(np.pi**3)))*np.sum(moddedk_list[:,mu]*self.alpha[:,nu]*self.SMInstance.patcharealist)
-
+        self.sigma = self.current @ self.alpha  # GS/m
         self.areasum = np.sum(self.SMInstance.patcharealist)
+
+    def rhozz(self, matrix, invtau_iso=0):
+        """Return rho_zz in mOhm cm, optionally adding an isotropic rate."""
+        sigma = self.current @ self._solve(matrix, invtau_iso)
+        return np.linalg.inv(sigma)[2, 2] / 10_000
+
+    def rhozz_at_field(self, B, invtau_iso=0):
+        return self.rhozz(self.SMInstance.matrix_at_field(B), invtau_iso)
 
     def plotScatteringOut(self):
         dgdt_out_list = self.dgdt_out_list
