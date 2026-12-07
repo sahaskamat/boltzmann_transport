@@ -15,14 +15,14 @@ def create_FS(dispersionInstance,res_z,res_xy):
     fermiSurfaceInstance.createFS(tilingformat="variable",alpha=0.1,parallelised=False) 
     return fermiSurfaceInstance
 
-def create_SM(dispersionInstance,fermiSurfaceInstance,invtau_iso,scattering_params_list):
+def create_SM(dispersionInstance,fermiSurfaceInstance,invtau_iso,invtau_aniso=None,scattering_params_list=[]):
     """
     scattering_params_list[i] should be a dict of the form
     [str:scattering kernel name,bool:delta in k,dict:kwargs dict for each scattering kernel]
     see examples/example_ADMR_with_wrapper.py for a usecase
     """
     scatteringMatrixInstance = scatteringMatrix(dispersionInstance=dispersionInstance,fermiSurfaceInstance=fermiSurfaceInstance)
-    scatteringMatrixInstance.createAmatrix_Bindependent_isotropic(invtau_iso)
+    scatteringMatrixInstance.createAmatrix_Bindependent_isotropic(invtau_iso, invtau_aniso)
 
     for scattering_params in scattering_params_list:
         scatteringmodel = scattering_params[0]

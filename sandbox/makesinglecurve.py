@@ -30,9 +30,9 @@ axes.plot(theta_array,rho_array_45/10000,"-o",ms=3)
 axes1.plot(theta_array,rho_array_0/rho_array_0[np.argmin(theta_array**2)],"-o",ms=3)
 axes1.plot(theta_array,rho_array_45/rho_array_45[np.argmin(theta_array**2)],"-o",ms=3)
 
-for phi in [0,15,30,45]:
-    axes.plot(*load_data_nov2026(sample="LSCO-2609-24A",field=41.5,phi=phi,temp=25))
-    theta,rho = load_data_nov2026(sample="LSCO-2609-24A",field=41.5,phi=phi,temp=25)
+for phi in [0,45]:
+    axes.plot(*load_data_nov2026(sample="LSCO-2609-24A",field=41.5,phi=phi,temp=15))
+    theta,rho = load_data_nov2026(sample="LSCO-2609-24A",field=41.5,phi=phi,temp=15)
     axes1.plot(theta,rho/rho[np.argmin(theta**2)])
 
 plt.show()
