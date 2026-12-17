@@ -13,7 +13,7 @@ class scatteringMatrix:
         self.dispersionInstance = dispersionInstance
         self.fermiSurfaceInstance = fermiSurfaceInstance
 
-    def createAmatrix_Bindependent_isotropic(self, invtau_iso, invtau_aniso=None):
+    def createAmatrix_Bindependent_isotropic(self, invtau_iso, invtau_aniso=None, n = 12):
         orbits = self.fermiSurfaceInstance.FSorbits
         self.stateslist = orbits.reshape(-1, 3)
         self.n = len(self.stateslist)
@@ -22,7 +22,7 @@ class scatteringMatrix:
         self.angleslist = np.arctan2(self.stateslist[:, 1], self.stateslist[:, 0])
 
         if invtau_aniso is not None:
-            self.invtau_aniso_list = (np.cos(2*self.angleslist)**12) * invtau_aniso
+            self.invtau_aniso_list = (np.abs(np.cos(2*self.angleslist))**n) * invtau_aniso
         else:
             self.invtau_aniso_list = np.zeros(self.n, dtype=float)
 

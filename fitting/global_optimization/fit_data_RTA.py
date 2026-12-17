@@ -1,4 +1,4 @@
-"""Fit the scans below, or pass a JSONL log to replay a joint fit."""
+"""Fit or replay ADMR scans. Use --errors LOG to get a saved fit's error bars."""
 
 import json
 import sys
@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from fit_data import make_fit_plotter
-from fitting_RTA import fit_admr_RTA
+from fitting_RTA import estimate_uncertainties, fit_admr_RTA
 from transport.wrappers import load_data_nov2026
 
 
@@ -21,15 +21,16 @@ band = dict(T=190e-3, T1multvalue=-0.132, T11multvalue=0.066, mumultvalue=0.81)
 # Set band_bounds to None to fit only Tzmultvalue and the rates.
 band_bounds = None
 mesh = dict(res_z=20, res_xy=100)
-bounds = dict(invtau_iso=(1.0, 40.0), invtau_aniso=(0.0, 500.0), Tzmultvalue=(0.015, 0.10))
+bounds = dict(invtau_iso=(1.0, 50.0), invtau_aniso=(0.0, 1000.0), Tzmultvalue=(0.015, 0.12))
 optimizer = dict(
     tz_points=20, tz_finalists=5, joint_steps=100,
     coarse=dict(seed=271, popsize=10, maxiter=1000, polish=False, tol=0.001),
 )
 angle_workers = 6
+show_plots = False
 
 
-def fit_sample(sample, temperatures, B, *, theta_ranges=None):
+def fit_sample(sample, temperatures, B, *, theta_ranges=None, error_bars=True):
     """Fit the sample with optional {temperature: (min_theta, max_theta)} limits."""
     theta_ranges = theta_ranges or {}
     shape = (len(temperatures), len(azimuths), len(theta_array))
@@ -49,6 +50,7 @@ def fit_sample(sample, temperatures, B, *, theta_ranges=None):
         measured_rhozz=measured, fit_mask=keep, sample=sample, B=B, band=band,
         mesh=mesh, bounds=bounds, coarse_tilts=coarse_tilts,
         optimizer=optimizer, angle_workers=angle_workers, band_bounds=band_bounds,
+        error_bars=error_bars,
     )
 
 
@@ -62,11 +64,13 @@ def _run_fit(**settings):
         for temp, data, keep, use in zip(
             settings["temperatures"], np.asarray(settings["measured_rhozz"]), masks, selected,
         )
-    ]
+    ] if show_plots else []
     plt.show(block=False)
 
     def update(i, predictions, evaluation=None, stage=None, score=None):
-        plotters[i](predictions[:, selected[i]], evaluation, stage, score)
+        if show_plots:
+            plotters[i](predictions[:, selected[i]], evaluation, stage, score)
+            plt.show()
 
     result, predictions = fit_admr_RTA(**settings, on_evaluation=update)
     print(f"Shared Tzmultvalue = {result['Tzmultvalue']:.8g}")
@@ -81,8 +85,39 @@ def _run_fit(**settings):
               f"{row['invtau_aniso']:20.6g}    {row['rms']:13.6g}")
         update(i, curve)
     print(f"Joint RMS = {result['rms']:.6g} mOhm cm across {result['points']} points")
+    if "uncertainty" in result:
+        print_uncertainties(result["uncertainty"])
     print(f"Log written to {result['log_path']}")
     return result, predictions
+
+
+def print_uncertainties(errors):
+    print("Approximate parameter uncertainties (independent, equal-variance residuals)")
+    for name, value, stderr in zip(errors["parameter_order"], errors["estimates"], errors["stderr"]):
+        if name in errors["profile_intervals"]:
+            interval = errors["profile_intervals"][name]
+            limits = ", ".join("unresolved" if end is None else f"{end:.6g}" for end in interval)
+            print(f"  {name} = {value:.6g}  (one-sided profile [{limits}])")
+        elif stderr is None:
+            print(f"  {name} = {value:.6g}  (error bar unavailable)")
+        else:
+            print(f"  {name} = {value:.6g} ± {stderr:.3g}")
+    for note in errors["notes"]:
+        print(f"  {note}")
+
+
+def errors_from_log(path):
+    with open(path, encoding="utf-8") as log:
+        settings = json.loads(log.readline())["fit"]
+        result = None
+        for row in map(json.loads, log):
+            if row["type"] in ("best_fit", "result"):
+                result = row
+    if result is None:
+        raise ValueError("The log has no completed fit to analyze.")
+    errors = estimate_uncertainties(result, **settings)
+    print_uncertainties(errors)
+    return errors
 
 
 def main(replay_log=None):
@@ -92,8 +127,11 @@ def main(replay_log=None):
         _run_fit(**settings)
     else:
         fit_sample(sample, temperatures, B)
-    plt.show()
+    
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    if sys.argv[1:2] == ["--errors"]:
+        errors_from_log(sys.argv[2])
+    else:
+        main(*sys.argv[1:])

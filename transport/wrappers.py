@@ -70,7 +70,7 @@ def makelist_parallel(function,inputslist,workers=8):
 
 def load_data_nov2026(sample,field,phi,temp):
     file_path = Path.cwd() / "data" / "admr_data" / "Maglab Nov 2026" / f"{field:.1f}T" / sample / f"T{temp:.0f}K_phi{phi:.0f}_B{field:.1f}T.csv"
-    theta,rho = np.loadtxt(file_path, delimiter=',', skiprows=1,usecols=[0,1],unpack=True)
+    theta,rho = np.loadtxt(file_path, delimiter=',', skiprows=1,usecols=[0,9],unpack=True)
     theta,rho = theta[np.argsort(theta)],rho[np.argsort(theta)]
     return theta,rho
 

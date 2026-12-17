@@ -7,7 +7,7 @@ from functools import lru_cache
 
 import numpy as np
 import scipy
-from scipy.optimize import brentq, differential_evolution
+from scipy.optimize import brentq, differential_evolution, least_squares
 
 from transport.conductivity import Conductivity
 from transport.wrappers import create_dispersion, create_FS, create_SM, polar_to_cartesian
@@ -52,7 +52,7 @@ def predict_rhozz(parameters, theta_array, azimuths, *, B, band, mesh, angle_wor
 def fit_admr_RTA(
     temperatures, theta_array, azimuths, measured_rhozz, fit_mask, *,
     sample, B, band, mesh, bounds, coarse_tilts, optimizer, band_bounds=None,
-    angle_workers=6, log_path=None, on_evaluation=None,
+    angle_workers=6, log_path=None, on_evaluation=None, error_bars=True,
 ):
     """Fit one shared band and two rates per temperature. Save inputs and trials."""
     settings = dict(
@@ -60,7 +60,7 @@ def fit_admr_RTA(
         azimuths=list(azimuths), measured_rhozz=np.asarray(measured_rhozz).tolist(),
         fit_mask=np.asarray(fit_mask).tolist(), sample=sample, B=B, band=band, mesh=mesh,
         bounds=bounds, coarse_tilts=np.asarray(coarse_tilts).tolist(), optimizer=optimizer,
-        band_bounds=band_bounds, angle_workers=angle_workers,
+        band_bounds=band_bounds, angle_workers=angle_workers, error_bars=error_bars,
     )
     log_path = log_path or f"fit_RTA_{datetime.now():%Y%m%d_%H%M%S_%f}.jsonl"
     with open(log_path, "x", encoding="utf-8") as log:
@@ -70,6 +70,9 @@ def fit_admr_RTA(
         save("run", model="RTA cos^12(2 phi_k)", fit=settings,
              versions=dict(numpy=np.__version__, scipy=scipy.__version__))
         result, predictions = _search(save, on_evaluation, **settings)
+        if error_bars:
+            save("best_fit", **result)
+            result["uncertainty"] = estimate_uncertainties(result, **settings)
         save("result", **result)
     return dict(result, log_path=str(log_path)), predictions
 
@@ -275,3 +278,195 @@ def _refine_joint(start, bounds, ntemps, iterations, evaluate, nshared=1, admiss
 
     _, parameters, predictions = zip(*fit)
     return point, parameters, np.array(predictions)
+
+
+def estimate_uncertainties(result, *, theta_array, azimuths, measured_rhozz, fit_mask,
+                           B, mesh, bounds, band_bounds=None, angle_workers=6, **_):
+    """Estimate joint parameter errors from the full masked resistivity residuals."""
+    band_bounds = band_bounds or {}
+    rate_names = ("invtau_iso", "invtau_aniso")
+    ratios = [name for name in BAND_RATIOS if name in band_bounds]
+    center = [result["Tzmultvalue"], *(result["band"][name] for name in ratios)]
+    names = ["Tzmultvalue", *ratios]
+    limits = [bounds["Tzmultvalue"], *(band_bounds[name] for name in ratios)]
+    nshared = len(center)
+    rows = result["by_temperature"]
+    for row in rows:
+        for name in rate_names:
+            names.append(f"{name}[{row['temperature']:g} K]")
+            center.append(row[name])
+            limits.append(bounds[name])
+
+    center = np.array(center)
+    lower, upper = np.array(limits).T
+    free = upper > lower
+    scale = (upper - lower)[free]
+    groups = np.r_[np.full(nshared, -1), np.repeat(np.arange(len(rows)), 2)][free]
+    names = list(np.asarray(names)[free])
+    nparams = len(names)
+    keep = np.asarray(fit_mask)
+    indices = [np.flatnonzero(mask) for mask in keep]
+    data = [row.ravel()[index] for row, index in zip(np.asarray(measured_rhozz), indices)]
+    dof = int(keep.sum()) - nparams
+    output = dict(method="hessian_half_sse", parameter_order=names, estimates=center[free].tolist(),
+                  stderr=[None] * nparams, covariance=None, profile_intervals={}, dof=dof,
+                  residual_variance=None, notes=[])
+    if "T" in band_bounds:
+        output["notes"].append("Rate uncertainties are conditional on the reference T energy scale.")
+    if dof <= 0:
+        output["notes"].append("There are too few fitted points to estimate the residual variance.")
+        return output
+
+    fields = [polar_to_cartesian(B, tilt, phi) for phi in azimuths for tilt in theta_array]
+    with ThreadPoolExecutor(max_workers=angle_workers) as pool:
+        @lru_cache(maxsize=16)
+        def model(tz, *values):
+            return _transport(tz, dict(result["band"], **dict(zip(ratios, values))), mesh, fields)
+
+        @lru_cache(maxsize=512)
+        def residual_at_temperature(i, shared, rate, aniso):
+            transport = model(*shared)
+            if transport is None:
+                return np.full(len(data[i]), np.nan)
+            return _curve(transport, rate, aniso, indices[i], pool) - data[i]
+
+        def residuals(offset):
+            point = center.copy()
+            point[free] += scale * offset
+            shared = tuple(point[:nshared])
+            rates = point[nshared:].reshape(-1, 2)
+            return np.concatenate([residual_at_temperature(i, shared, *pair)
+                                   for i, pair in enumerate(rates)])
+
+        zero = np.zeros(nparams)
+        residual = residuals(zero)
+        sse = float(residual @ residual)
+        if not np.isclose(sse, result["sse"], rtol=1e-6, atol=1e-10):
+            output["notes"].append("The recomputed SSE differs from the logged best-fit SSE.")
+            return output
+        variance = sse / dof
+        output["residual_variance"] = variance
+        if variance <= 0:
+            output["notes"].append("The residuals do not give a positive variance estimate.")
+            return output
+
+        lo = np.minimum(0, (lower[free] - center[free]) / scale)
+        hi = np.maximum(0, (upper[free] - center[free]) / scale)
+        room = np.minimum(-lo, hi)
+        interior = room > 1e-7
+        if np.any(interior):
+            def interior_residuals(offset):
+                point = zero.copy()
+                point[interior] = offset
+                return residuals(point)
+
+            steps = np.minimum(1e-4, room[interior] / 2)
+            try:
+                covariance = _hessian_covariance(interior_residuals, steps, groups[interior], variance)
+            except (ValueError, np.linalg.LinAlgError) as error:
+                output["notes"].append(str(error))
+            else:
+                errors = np.sqrt(np.diag(covariance)) * scale[interior]
+                covariance *= np.outer(scale[interior], scale[interior])
+                full_covariance = np.full((nparams, nparams), None)
+                full_covariance[np.ix_(interior, interior)] = covariance
+                output["covariance"] = full_covariance.tolist()
+                for i, error in zip(np.flatnonzero(interior), errors):
+                    output["stderr"][i] = float(error)
+                if not np.all(interior):
+                    output["notes"].append("Symmetric errors are conditional on parameters at their bounds.")
+
+        for i in np.flatnonzero(~interior):
+            try:
+                endpoint = _profile_endpoint(residuals, lo, hi, i, sse, variance)
+            except (ValueError, np.linalg.LinAlgError) as error:
+                output["notes"].append(f"{names[i]} profile unavailable. {error}")
+                continue
+            value = center[free][i]
+            endpoint = None if endpoint is None else float(value + scale[i] * endpoint)
+            output["profile_intervals"][names[i]] = (
+                [float(value), endpoint] if -lo[i] <= hi[i] else [endpoint, float(value)]
+            )
+            if endpoint is None:
+                output["notes"].append(f"{names[i]} profile did not cross the threshold within its bounds.")
+    return output
+
+
+def _hessian_covariance(residuals, steps, groups, variance):
+    """Invert the Hessian of half the SSE after checking two difference steps."""
+    n = len(steps)
+    base = residuals(np.zeros(n))
+    previous = None
+    reason = "The joint curvature is too flat or is not positive definite."
+    for divisor in (1, 2, 4, 8, 16):
+        step = steps / divisor
+        offsets = np.diag(step)
+        jacobian = np.empty((base.size, n))
+        residual_curvature = np.zeros((n, n))
+        for i, a in enumerate(offsets):
+            plus, minus = residuals(a), residuals(-a)
+            jacobian[:, i] = (plus - minus) / (2 * step[i])
+            residual_curvature[i, i] = base @ (plus + minus - 2 * base) / step[i]**2
+            for j, b in enumerate(offsets[:i]):
+                if groups[i] == -1 or groups[j] == -1 or groups[i] == groups[j]:
+                    mixed = residuals(a + b) - residuals(a - b) - residuals(-a + b) + residuals(-a - b)
+                    residual_curvature[i, j] = residual_curvature[j, i] = (
+                        base @ mixed / (4 * step[i] * step[j])
+                    )
+        # The SSE Hessian includes the curvature of the residuals as well as J.T @ J.
+        hessian = jacobian.T @ jacobian + residual_curvature
+        if not np.isfinite(hessian).all():
+            raise ValueError("Could not evaluate curvature within the model's valid region.")
+        eigenvalues = np.linalg.eigvalsh(hessian)
+        if eigenvalues[0] <= max(0, 1e-10 * eigenvalues[-1]):
+            previous = None
+            continue
+        inverse = np.linalg.inv(hessian)
+        covariance = variance * inverse
+        errors = np.sqrt(np.diag(covariance))
+        if previous is not None:
+            change = np.max(np.abs(previous - covariance) / np.outer(errors, errors))
+            if change <= 0.05:
+                gradient = jacobian.T @ base
+                if gradient @ inverse @ gradient > 0.1 * variance:
+                    raise ValueError("The reported solution is too far from a local SSE minimum.")
+                return covariance
+        previous = covariance
+        reason = "The covariance did not stabilize as the difference steps were halved."
+    raise ValueError(reason)
+
+
+def _profile_endpoint(residuals, lo, hi, index, sse, variance):
+    """Find the inward endpoint at a profiled SSE increase of one residual variance."""
+    others = np.arange(len(lo)) != index
+    direction = 1 if -lo[index] <= hi[index] else -1
+    limit = hi[index] if direction == 1 else -lo[index]
+
+    def excess(distance):
+        trial = np.zeros(len(lo))
+        trial[index] = direction * distance
+
+        def nuisance_residuals(values):
+            trial[others] = values
+            return residuals(trial)
+
+        if others.any():
+            fit = least_squares(nuisance_residuals, trial[others], bounds=(lo[others], hi[others]),
+                                max_nfev=60)
+            if not fit.success:
+                raise ValueError("The nuisance-parameter fit did not converge.")
+            r = fit.fun
+        else:
+            r = residuals(trial)
+        if not np.isfinite(r).all():
+            raise ValueError("The profile left the model's valid region.")
+        return float(r @ r - sse - variance)
+
+    if excess(0) < -1.1 * variance:
+        raise ValueError("The profile found a substantially lower SSE than the reported best fit.")
+    start = 0.0
+    for distance in np.unique(np.minimum(0.001 * 2.0**np.arange(12), limit)):
+        if excess(distance) >= 0:
+            return direction * brentq(excess, start, distance, xtol=1e-7)
+        start = distance
+    return None
